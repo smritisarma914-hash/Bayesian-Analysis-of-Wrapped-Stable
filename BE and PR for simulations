@@ -1,806 +1,5 @@
-# MCMC Bayes Estimator (BE) and Posterior Risk (PR)
-# for Wrapped Fourier (Truncated) Model under L3 Loss Function
+#  MCMC for Wrapped Fourier Model Jeffreys' prior (moderated) + SELF loss (posterior mean / var)
 
-rm(list=ls())
-set.seed(123)
-two.pi <- 2*pi
-
-r_dws <- function(n, rho, alpha, mu, K=50, mgrid=720) {
-  grid <- seq(0, two.pi, length.out = mgrid + 1)[-(mgrid+1)]
-  p_seq <- 1:K
-  dens_vals <- sapply(grid, function(th) {
-    val <- 1 + 2 * sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    if (is.nan(val) || val < 0) return(0) else return(val)
-  })
-  probs <- dens_vals / sum(dens_vals)
-  idx <- sample.int(mgrid, size = n, replace = TRUE, prob = probs)
-  jittered <- grid[idx] + runif(n, -two.pi/mgrid/2, two.pi/mgrid/2)
-  return((jittered %% two.pi))
-}
-
-loglik_dws <- function(theta_vec, rho, alpha, mu, K=50) {
-  p_seq <- 1:K
-  inner_logs <- sapply(theta_vec, function(th) {
-    s <- sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    val <- 1 + 2 * s
-    if (!is.finite(val) || val <= 0) return(NA_real_) else return(log(val))
-  })
-  if (any(is.na(inner_logs))) return(-Inf)
-  return(sum(inner_logs) - length(theta_vec)*log(two.pi))
-}
-
-circular_mean <- function(angles, w = NULL) {
-  if (is.null(w)) w <- rep(1/length(angles), length(angles))
-  C <- sum(w * cos(angles)); S <- sum(w * sin(angles))
-  mu_hat <- atan2(S, C)
-  if (mu_hat < 0) mu_hat <- mu_hat + two.pi
-  return(mu_hat)
-}
-
-logit <- function(x) log(x/(1-x))
-ilogit <- function(u) 1/(1+exp(-u))
-
-mcmc_dws <- function(theta_vec,
-                     niter = 20000, burnin = 5000, thin = 5,
-                     K = 50,
-                     init = list(rho = 0.5, alpha = 1, mu = pi),
-                     prop_sd = list(u = 0.12, v = 0.04, mu = 0.15),
-                     verbose = FALSE) {
-  nsave <- floor((niter - burnin) / thin)
-  out <- list(rho = numeric(nsave),
-              alpha = numeric(nsave),
-              mu = numeric(nsave))
-  
-  rho_curr <- init$rho
-  alpha_curr <- init$alpha
-  mu_curr <- init$mu %% two.pi
-  u_curr <- logit(rho_curr)
-  v_curr <- log(alpha_curr)
-  ll_curr <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_curr, K)
-  
-  for (iter in 1:niter) {
-    # Update rho
-    u_prop <- rnorm(1, u_curr, prop_sd$u)
-    rho_prop <- ilogit(u_prop)
-    if (rho_prop > 0 && rho_prop < 1) {
-      ll_prop <- loglik_dws(theta_vec, rho_prop, alpha_curr, mu_curr, K)
-      logA <- ll_prop - ll_curr
-      if (log(runif(1)) < logA) {
-        u_curr <- u_prop; rho_curr <- rho_prop; ll_curr <- ll_prop
-      }
-    }
-    
-        v_prop <- rnorm(1, v_curr, prop_sd$v)
-    alpha_prop <- exp(v_prop)
-    if (alpha_prop > 0 && alpha_prop <= 5) {
-      ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_prop, mu_curr, K)
-      logA <- ll_prop - ll_curr
-      if (log(runif(1)) < logA) {
-        v_curr <- v_prop; alpha_curr <- alpha_prop; ll_curr <- ll_prop
-      }
-    }
-    
-        mu_prop <- (mu_curr + rnorm(1, 0, prop_sd$mu)) %% two.pi
-    ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_prop, K)
-    if (log(runif(1)) < (ll_prop - ll_curr)) {
-      mu_curr <- mu_prop; ll_curr <- ll_prop
-    }
-    
-    if (iter > burnin && ((iter - burnin) %% thin == 0)) {
-      idx <- (iter - burnin)/thin
-      out$rho[idx] <- rho_curr
-      out$alpha[idx] <- alpha_curr
-      out$mu[idx] <- mu_curr
-    }
-  }
-  return(out)
-}
-
-# -------------- Compute BE & PR under L3 loss --------------
-compute_BE_PR <- function(samples) {
-  # For each parameter, compute expectations of 1/theta and 1/theta^2
-  E_inv_rho <- mean(1 / samples$rho)
-  E_inv2_rho <- mean(1 / (samples$rho^2))
-  E_inv_alpha <- mean(1 / samples$alpha)
-  E_inv2_alpha <- mean(1 / (samples$alpha^2))
-  E_inv_mu <- mean(1 / samples$mu)
-  E_inv2_mu <- mean(1 / (samples$mu^2))
-  
-    BE_rho <- E_inv_rho / E_inv2_rho
-  PR_rho <- 1 - (E_inv_rho^2 / E_inv2_rho)
-  BE_alpha <- E_inv_alpha / E_inv2_alpha
-  PR_alpha <- 1 - (E_inv_alpha^2 / E_inv2_alpha)
-  BE_mu <- E_inv_mu / E_inv2_mu
-  PR_mu <- 1 - (E_inv_mu^2 / E_inv2_mu)
-  
-  return(list(BE = c(rho = BE_rho, alpha = BE_alpha, mu = BE_mu),
-              PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
-}
-
-
-
-# SIMULATION LOOP
-
-sample_sizes <- c(20, 40, 60, 80, 100)
-rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
-
-results <- data.frame(
-  n = integer(), 
-  BE_rho = numeric(), PR_rho = numeric(),
-  BE_alpha = numeric(), PR_alpha = numeric(),
-  BE_mu = numeric(), PR_mu = numeric()
-)
-
-for (n in sample_sizes) {
-  cat("\nRunning for sample size n =", n, "...\n")
-  theta <- r_dws(n, rho_true, alpha_true, mu_true)
-  mcmc_out <- mcmc_dws(theta)
-  res <- compute_BE_PR(mcmc_out)
-  results <- rbind(results, data.frame(
-    n = n,
-    BE_rho = res$BE["rho"], PR_rho = res$PR["rho"],
-    BE_alpha = res$BE["alpha"], PR_alpha = res$PR["alpha"],
-    BE_mu = res$BE["mu"], PR_mu = res$PR["mu"]
-  ))
-}
-
-cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under L3 Loss =====\n")
-print(round(results, 5))
-
-
-
-
-
-
-# MCMC Bayes Estimator (BE) and Posterior Risk (PR)
-# for Wrapped Fourier (Truncated) Model under SLLF
-
-rm(list=ls())
-set.seed(123)
-two.pi <- 2*pi
-
-# ------------------ helper functions ------------------
-r_dws <- function(n, rho, alpha, mu, K=50, mgrid=720) {
-  grid <- seq(0, two.pi, length.out = mgrid + 1)[-(mgrid+1)]
-  p_seq <- 1:K
-  dens_vals <- sapply(grid, function(th) {
-    val <- 1 + 2 * sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    if (is.nan(val) || val < 0) return(0) else return(val)
-  })
-  probs <- dens_vals / sum(dens_vals)
-  idx <- sample.int(mgrid, size = n, replace = TRUE, prob = probs)
-  jittered <- grid[idx] + runif(n, -two.pi/mgrid/2, two.pi/mgrid/2)
-  return((jittered %% two.pi))
-}
-
-loglik_dws <- function(theta_vec, rho, alpha, mu, K=50) {
-  p_seq <- 1:K
-  inner_logs <- sapply(theta_vec, function(th) {
-    s <- sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    val <- 1 + 2 * s
-    if (!is.finite(val) || val <= 0) return(NA_real_) else return(log(val))
-  })
-  if (any(is.na(inner_logs))) return(-Inf)
-  return(sum(inner_logs) - length(theta_vec)*log(two.pi))
-}
-
-circular_mean <- function(angles, w = NULL) {
-  if (is.null(w)) w <- rep(1/length(angles), length(angles))
-  C <- sum(w * cos(angles)); S <- sum(w * sin(angles))
-  mu_hat <- atan2(S, C)
-  if (mu_hat < 0) mu_hat <- mu_hat + two.pi
-  return(mu_hat)
-}
-
-logit <- function(x) log(x/(1-x))
-ilogit <- function(u) 1/(1+exp(-u))
-
-mcmc_dws <- function(theta_vec,
-                     niter = 20000, burnin = 5000, thin = 5,
-                     K = 50,
-                     init = list(rho = 0.5, alpha = 1, mu = pi),
-                     prop_sd = list(u = 0.12, v = 0.04, mu = 0.15),
-                     verbose = FALSE) {
-  nsave <- floor((niter - burnin) / thin)
-  out <- list(rho = numeric(nsave),
-              alpha = numeric(nsave),
-              mu = numeric(nsave))
-  
-  rho_curr <- init$rho
-  alpha_curr <- init$alpha
-  mu_curr <- init$mu %% two.pi
-  u_curr <- logit(rho_curr)
-  v_curr <- log(alpha_curr)
-  ll_curr <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_curr, K)
-  
-  for (iter in 1:niter) {
-    # Update rho
-    u_prop <- rnorm(1, u_curr, prop_sd$u)
-    rho_prop <- ilogit(u_prop)
-    if (rho_prop > 0 && rho_prop < 1) {
-      ll_prop <- loglik_dws(theta_vec, rho_prop, alpha_curr, mu_curr, K)
-      logA <- ll_prop - ll_curr
-      if (log(runif(1)) < logA) {
-        u_curr <- u_prop; rho_curr <- rho_prop; ll_curr <- ll_prop
-      }
-    }
-    
-    # Update alpha
-    v_prop <- rnorm(1, v_curr, prop_sd$v)
-    alpha_prop <- exp(v_prop)
-    if (alpha_prop > 0 && alpha_prop <= 5) {
-      ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_prop, mu_curr, K)
-      logA <- ll_prop - ll_curr
-      if (log(runif(1)) < logA) {
-        v_curr <- v_prop; alpha_curr <- alpha_prop; ll_curr <- ll_prop
-      }
-    }
-    
-    # Update mu
-    mu_prop <- (mu_curr + rnorm(1, 0, prop_sd$mu)) %% two.pi
-    ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_prop, K)
-    if (log(runif(1)) < (ll_prop - ll_curr)) {
-      mu_curr <- mu_prop; ll_curr <- ll_prop
-    }
-    
-    if (iter > burnin && ((iter - burnin) %% thin == 0)) {
-      idx <- (iter - burnin)/thin
-      out$rho[idx] <- rho_curr
-      out$alpha[idx] <- alpha_curr
-      out$mu[idx] <- mu_curr
-    }
-  }
-  return(out)
-}
-
-# ------------------ Compute BE & PR under SLLF (L5) ------------------
-compute_BE_PR_SLLF <- function(samples) {
-  
-  Elog_rho <- mean(log(samples$rho))
-  Varlog_rho <- var(log(samples$rho))
-  
-  Elog_alpha <- mean(log(samples$alpha))
-  Varlog_alpha <- var(log(samples$alpha))
-  
-  Elog_mu <- mean(log(samples$mu))
-  Varlog_mu <- var(log(samples$mu))
-  
-    BE_rho <- exp(Elog_rho)
-  BE_alpha <- exp(Elog_alpha)
-  BE_mu <- exp(Elog_mu)
-  
-    PR_rho <- exp(Elog_rho) * Varlog_rho
-  PR_alpha <- exp(Elog_alpha) * Varlog_alpha
-  PR_mu <- exp(Elog_mu) * Varlog_mu
-  
-  return(list(BE = c(rho = BE_rho, alpha = BE_alpha, mu = BE_mu),
-              PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
-}
-
-# SIMULATION LOOP
-
-sample_sizes <- c(20, 40, 60, 80, 100)
-rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
-
-results <- data.frame(
-  n = integer(), 
-  BE_rho = numeric(), PR_rho = numeric(),
-  BE_alpha = numeric(), PR_alpha = numeric(),
-  BE_mu = numeric(), PR_mu = numeric()
-)
-
-for (n in sample_sizes) {
-  cat("\nRunning for sample size n =", n, "...\n")
-  theta <- r_dws(n, rho_true, alpha_true, mu_true)
-  mcmc_out <- mcmc_dws(theta)
-  res <- compute_BE_PR_SLLF(mcmc_out)
-  results <- rbind(results, data.frame(
-    n = n,
-    BE_rho = res$BE["rho"], PR_rho = res$PR["rho"],
-    BE_alpha = res$BE["alpha"], PR_alpha = res$PR["alpha"],
-    BE_mu = res$BE["mu"], PR_mu = res$PR["mu"]
-  ))
-}
-
-cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under L5 (SLLF) =====\n")
-print(round(results, 6))
-
-
-
-Jeffrey's prior, L3 loss function
-# MCMC Bayes Estimator (BE) and Posterior Risk (PR)
-# for Wrapped Fourier (Truncated) Model
-# using Jeffreys' Prior and SELF (L3) Loss Function
-
-rm(list=ls())
-set.seed(123)
-two.pi <- 2*pi
-
-r_dws <- function(n, rho, alpha, mu, K=50, mgrid=720) {
-  grid <- seq(0, two.pi, length.out = mgrid + 1)[-(mgrid+1)]
-  p_seq <- 1:K
-  dens_vals <- sapply(grid, function(th) {
-    val <- 1 + 2 * sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    if (is.nan(val) || val < 0) return(0) else return(val)
-  })
-  probs <- dens_vals / sum(dens_vals)
-  idx <- sample.int(mgrid, size = n, replace = TRUE, prob = probs)
-  jittered <- grid[idx] + runif(n, -two.pi/mgrid/2, two.pi/mgrid/2)
-  return((jittered %% two.pi))
-}
-
-loglik_dws <- function(theta_vec, rho, alpha, mu, K=50) {
-  p_seq <- 1:K
-  inner_logs <- sapply(theta_vec, function(th) {
-    s <- sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    val <- 1 + 2 * s
-    if (!is.finite(val) || val <= 0) return(NA_real_) else return(log(val))
-  })
-  if (any(is.na(inner_logs))) return(-Inf)
-  return(sum(inner_logs) - length(theta_vec)*log(two.pi))
-}
-
-# Here we assume π(ρ) ∝ 1/(ρ*(1−ρ)), π(α) ∝ 1/α, π(μ) uniform
-log_prior_jeffreys <- function(rho, alpha, mu) {
-  if (rho <= 0 || rho >= 1 || alpha <= 0 || alpha > 5) return(-Inf)
-  return(-log(rho) - log(1 - rho) - log(alpha))
-}
-
-logit <- function(x) log(x/(1-x))
-ilogit <- function(u) 1/(1+exp(-u))
-
-mcmc_dws <- function(theta_vec,
-                     niter = 20000, burnin = 5000, thin = 5,
-                     K = 50,
-                     init = list(rho = 0.5, alpha = 1, mu = pi),
-                     prop_sd = list(u = 0.12, v = 0.04, mu = 0.15)) {
-  nsave <- floor((niter - burnin) / thin)
-  out <- list(rho = numeric(nsave),
-              alpha = numeric(nsave),
-              mu = numeric(nsave))
-  
-  rho_curr <- init$rho
-  alpha_curr <- init$alpha
-  mu_curr <- init$mu %% two.pi
-  u_curr <- logit(rho_curr)
-  v_curr <- log(alpha_curr)
-  
-  ll_curr <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_curr, K)
-  lp_curr <- ll_curr + log_prior_jeffreys(rho_curr, alpha_curr, mu_curr)
-  
-  for (iter in 1:niter) {
-    # --- update rho
-    u_prop <- rnorm(1, mean = u_curr, sd = prop_sd$u)
-    rho_prop <- ilogit(u_prop)
-    if (rho_prop > 0 && rho_prop < 1) {
-      ll_prop <- loglik_dws(theta_vec, rho_prop, alpha_curr, mu_curr, K)
-      lp_prop <- ll_prop + log_prior_jeffreys(rho_prop, alpha_curr, mu_curr)
-      logA <- lp_prop - lp_curr
-      if (log(runif(1)) < logA) {
-        u_curr <- u_prop
-        rho_curr <- rho_prop
-        lp_curr <- lp_prop
-      }
-    }
-    
-    # --- update alpha
-    v_prop <- rnorm(1, mean = v_curr, sd = prop_sd$v)
-    alpha_prop <- exp(v_prop)
-    if (alpha_prop > 0 && alpha_prop <= 5) {
-      ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_prop, mu_curr, K)
-      lp_prop <- ll_prop + log_prior_jeffreys(rho_curr, alpha_prop, mu_curr)
-      logA <- lp_prop - lp_curr
-      if (log(runif(1)) < logA) {
-        v_curr <- v_prop
-        alpha_curr <- alpha_prop
-        lp_curr <- lp_prop
-      }
-    }
-    
-    # --- update mu
-    mu_prop <- (mu_curr + rnorm(1, mean = 0, sd = prop_sd$mu)) %% two.pi
-    ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_prop, K)
-    lp_prop <- ll_prop + log_prior_jeffreys(rho_curr, alpha_curr, mu_prop)
-    logA <- lp_prop - lp_curr
-    if (log(runif(1)) < logA) {
-      mu_curr <- mu_prop
-      lp_curr <- lp_prop
-    }
-    
-    if (iter > burnin && ((iter - burnin) %% thin == 0)) {
-      idx <- (iter - burnin)/thin
-      out$rho[idx] <- rho_curr
-      out$alpha[idx] <- alpha_curr
-      out$mu[idx] <- mu_curr
-    }
-  }
-  return(out)
-}
-
-compute_BE_PR <- function(samples) {
-  # Expectation of theta^{-1} and theta^{-2}
-  E_inv_rho <- mean(1 / samples$rho)
-  E_inv2_rho <- mean(1 / (samples$rho^2))
-  
-  E_inv_alpha <- mean(1 / samples$alpha)
-  E_inv2_alpha <- mean(1 / (samples$alpha^2))
-  
-  E_inv_mu <- mean(1 / samples$mu)
-  E_inv2_mu <- mean(1 / (samples$mu^2))
-  
-  # SELF (L3) Bayes estimator and posterior risk
-  BE_rho <- E_inv_rho / E_inv2_rho
-  PR_rho <- 1 - (E_inv_rho^2 / E_inv2_rho)
-  
-  BE_alpha <- E_inv_alpha / E_inv2_alpha
-  PR_alpha <- 1 - (E_inv_alpha^2 / E_inv2_alpha)
-  
-  BE_mu <- E_inv_mu / E_inv2_mu
-  PR_mu <- 1 - (E_inv_mu^2 / E_inv2_mu)
-  
-  return(list(BE = c(rho = BE_rho, alpha = BE_alpha, mu = BE_mu),
-              PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
-}
-
-# SIMULATION LOOP FOR DIFFERENT SAMPLE SIZES
-
-sample_sizes <- c(20, 40, 60, 80, 100)
-rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
-
-results <- data.frame(
-  n = integer(), 
-  BE_rho = numeric(), PR_rho = numeric(),
-  BE_alpha = numeric(), PR_alpha = numeric(),
-  BE_mu = numeric(), PR_mu = numeric()
-)
-
-for (n in sample_sizes) {
-  cat("\nRunning for sample size n =", n, "...\n")
-  theta <- r_dws(n, rho_true, alpha_true, mu_true)
-  mcmc_out <- mcmc_dws(theta)
-  res <- compute_BE_PR(mcmc_out)
-  results <- rbind(results, data.frame(
-    n = n,
-    BE_rho = res$BE["rho"], PR_rho = res$PR["rho"],
-    BE_alpha = res$BE["alpha"], PR_alpha = res$PR["alpha"],
-    BE_mu = res$BE["mu"], PR_mu = res$PR["mu"]
-  ))
-}
-
-cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under Jeffreys' Prior and SELF (L3) Loss =====\n")
-print(round(results, 5))
-
-
-
-
-
-
-#########Jeffrey's prior
-# ==========================================================
-# MCMC Bayes Estimator (BE) and Posterior Risk (PR)
-# for Wrapped Fourier (Truncated) Model under SLLF (L5)
-# with Jeffreys Prior
-# ==========================================================
-rm(list=ls())
-set.seed(123)
-two.pi <- 2*pi
-
-# ------------------ helper functions ------------------
-r_dws <- function(n, rho, alpha, mu, K=50, mgrid=720) {
-  grid <- seq(0, two.pi, length.out = mgrid + 1)[-(mgrid+1)]
-  p_seq <- 1:K
-  dens_vals <- sapply(grid, function(th) {
-    val <- 1 + 2 * sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    if (is.nan(val) || val < 0) return(0) else return(val)
-  })
-  probs <- dens_vals / sum(dens_vals)
-  idx <- sample.int(mgrid, size = n, replace = TRUE, prob = probs)
-  jittered <- grid[idx] + runif(n, -two.pi/mgrid/2, two.pi/mgrid/2)
-  return((jittered %% two.pi))
-}
-
-loglik_dws <- function(theta_vec, rho, alpha, mu, K=50) {
-  p_seq <- 1:K
-  inner_logs <- sapply(theta_vec, function(th) {
-    s <- sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    val <- 1 + 2 * s
-    if (!is.finite(val) || val <= 0) return(NA_real_) else return(log(val))
-  })
-  if (any(is.na(inner_logs))) return(-Inf)
-  return(sum(inner_logs) - length(theta_vec)*log(two.pi))
-}
-
-# -------------- MCMC sampler --------------
-logit <- function(x) log(x/(1-x))
-ilogit <- function(u) 1/(1+exp(-u))
-
-mcmc_dws <- function(theta_vec,
-                     niter = 20000, burnin = 5000, thin = 5,
-                     K = 50,
-                     init = list(rho = 0.5, alpha = 1, mu = pi),
-                     prop_sd = list(u = 0.12, v = 0.04, mu = 0.15),
-                     verbose = FALSE) {
-  nsave <- floor((niter - burnin) / thin)
-  out <- list(rho = numeric(nsave),
-              alpha = numeric(nsave),
-              mu = numeric(nsave))
-  
-  rho_curr <- init$rho
-  alpha_curr <- init$alpha
-  mu_curr <- init$mu %% two.pi
-  u_curr <- logit(rho_curr)
-  v_curr <- log(alpha_curr)
-  ll_curr <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_curr, K)
-  
-  # --- Jeffreys prior log term ---
-  log_prior_curr <- -0.5*log(rho_curr*(1-rho_curr)) - log(alpha_curr)
-  
-  for (iter in 1:niter) {
-    # Update rho
-    u_prop <- rnorm(1, u_curr, prop_sd$u)
-    rho_prop <- ilogit(u_prop)
-    if (rho_prop > 0 && rho_prop < 1) {
-      ll_prop <- loglik_dws(theta_vec, rho_prop, alpha_curr, mu_curr, K)
-      log_prior_prop <- -0.5*log(rho_prop*(1-rho_prop)) - log(alpha_curr)
-      logA <- (ll_prop + log_prior_prop) - (ll_curr + log_prior_curr)
-      if (log(runif(1)) < logA) {
-        u_curr <- u_prop; rho_curr <- rho_prop
-        ll_curr <- ll_prop; log_prior_curr <- log_prior_prop
-      }
-    }
-    
-    # Update alpha
-    v_prop <- rnorm(1, v_curr, prop_sd$v)
-    alpha_prop <- exp(v_prop)
-    if (alpha_prop > 0 && alpha_prop <= 5) {
-      ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_prop, mu_curr, K)
-      log_prior_prop <- -0.5*log(rho_curr*(1-rho_curr)) - log(alpha_prop)
-      logA <- (ll_prop + log_prior_prop) - (ll_curr + log_prior_curr)
-      if (log(runif(1)) < logA) {
-        v_curr <- v_prop; alpha_curr <- alpha_prop
-        ll_curr <- ll_prop; log_prior_curr <- log_prior_prop
-      }
-    }
-    
-    # Update mu (uniform prior)
-    mu_prop <- (mu_curr + rnorm(1, 0, prop_sd$mu)) %% two.pi
-    ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_prop, K)
-    logA <- ll_prop - ll_curr
-    if (log(runif(1)) < logA) {
-      mu_curr <- mu_prop; ll_curr <- ll_prop
-    }
-    
-    if (iter > burnin && ((iter - burnin) %% thin == 0)) {
-      idx <- (iter - burnin)/thin
-      out$rho[idx] <- rho_curr
-      out$alpha[idx] <- alpha_curr
-      out$mu[idx] <- mu_curr
-    }
-  }
-  return(out)
-}
-
-# -------------- Compute BE & PR under SLLF (L5) --------------
-compute_BE_PR_SLLF <- function(samples) {
-  log_rho <- log(samples$rho)
-  log_alpha <- log(samples$alpha)
-  log_mu <- log(samples$mu)
-  
-  Elog_rho <- mean(log_rho); Varlog_rho <- var(log_rho)
-  Elog_alpha <- mean(log_alpha); Varlog_alpha <- var(log_alpha)
-  Elog_mu <- mean(log_mu); Varlog_mu <- var(log_mu)
-  
-  BE_rho <- exp(Elog_rho)
-  PR_rho <- exp(Elog_rho) * Varlog_rho
-  BE_alpha <- exp(Elog_alpha)
-  PR_alpha <- exp(Elog_alpha) * Varlog_alpha
-  BE_mu <- exp(Elog_mu)
-  PR_mu <- exp(Elog_mu) * Varlog_mu
-  
-  return(list(BE = c(rho = BE_rho, alpha = BE_alpha, mu = BE_mu),
-              PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
-}
-
-# ==========================================================
-# SIMULATION LOOP
-# ==========================================================
-sample_sizes <- c(20, 40, 60, 80, 100)
-rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
-
-results <- data.frame(
-  n = integer(), 
-  BE_rho = numeric(), PR_rho = numeric(),
-  BE_alpha = numeric(), PR_alpha = numeric(),
-  BE_mu = numeric(), PR_mu = numeric()
-)
-
-for (n in sample_sizes) {
-  cat("\nRunning for sample size n =", n, "...\n")
-  theta <- r_dws(n, rho_true, alpha_true, mu_true)
-  mcmc_out <- mcmc_dws(theta)
-  res <- compute_BE_PR_SLLF(mcmc_out)
-  results <- rbind(results, data.frame(
-    n = n,
-    BE_rho = res$BE["rho"], PR_rho = res$PR["rho"],
-    BE_alpha = res$BE["alpha"], PR_alpha = res$PR["alpha"],
-    BE_mu = res$BE["mu"], PR_mu = res$PR["mu"]
-  ))
-}
-
-cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under SLLF (L5) =====\n")
-print(round(results, 5))
-
-
-
-
-
-
-# ==========================================================
-# MCMC Bayes Estimator (BE) and Posterior Risk (PR)
-# for Wrapped Fourier (Truncated) Model under SLLF (L5)
-# with Jeffreys Prior
-# ==========================================================
-rm(list=ls())
-set.seed(123)
-two.pi <- 2*pi
-
-# ------------------ helper functions ------------------
-r_dws <- function(n, rho, alpha, mu, K=50, mgrid=720) {
-  grid <- seq(0, two.pi, length.out = mgrid + 1)[-(mgrid+1)]
-  p_seq <- 1:K
-  dens_vals <- sapply(grid, function(th) {
-    val <- 1 + 2 * sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    if (is.nan(val) || val < 0) return(0) else return(val)
-  })
-  probs <- dens_vals / sum(dens_vals)
-  idx <- sample.int(mgrid, size = n, replace = TRUE, prob = probs)
-  jittered <- grid[idx] + runif(n, -two.pi/mgrid/2, two.pi/mgrid/2)
-  return((jittered %% two.pi))
-}
-
-loglik_dws <- function(theta_vec, rho, alpha, mu, K=50) {
-  p_seq <- 1:K
-  inner_logs <- sapply(theta_vec, function(th) {
-    s <- sum(rho^(p_seq^alpha) * cos(p_seq * (th - mu)))
-    val <- 1 + 2 * s
-    if (!is.finite(val) || val <= 0) return(NA_real_) else return(log(val))
-  })
-  if (any(is.na(inner_logs))) return(-Inf)
-  return(sum(inner_logs) - length(theta_vec)*log(two.pi))
-}
-
-# -------------- MCMC sampler --------------
-logit <- function(x) log(x/(1-x))
-ilogit <- function(u) 1/(1+exp(-u))
-
-mcmc_dws <- function(theta_vec,
-                     niter = 20000, burnin = 5000, thin = 5,
-                     K = 50,
-                     init = list(rho = 0.5, alpha = 1, mu = pi),
-                     prop_sd = list(u = 0.12, v = 0.04, mu = 0.15),
-                     verbose = FALSE) {
-  nsave <- floor((niter - burnin) / thin)
-  out <- list(rho = numeric(nsave),
-              alpha = numeric(nsave),
-              mu = numeric(nsave))
-  
-  rho_curr <- init$rho
-  alpha_curr <- init$alpha
-  mu_curr <- init$mu %% two.pi
-  u_curr <- logit(rho_curr)
-  v_curr <- log(alpha_curr)
-  ll_curr <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_curr, K)
-  
-  # --- Jeffreys prior log term ---
-  log_prior_curr <- -0.5*log(rho_curr*(1-rho_curr)) - log(alpha_curr)
-  
-  for (iter in 1:niter) {
-    # Update rho
-    u_prop <- rnorm(1, u_curr, prop_sd$u)
-    rho_prop <- ilogit(u_prop)
-    if (rho_prop > 0 && rho_prop < 1) {
-      ll_prop <- loglik_dws(theta_vec, rho_prop, alpha_curr, mu_curr, K)
-      log_prior_prop <- -0.5*log(rho_prop*(1-rho_prop)) - log(alpha_curr)
-      logA <- (ll_prop + log_prior_prop) - (ll_curr + log_prior_curr)
-      if (log(runif(1)) < logA) {
-        u_curr <- u_prop; rho_curr <- rho_prop
-        ll_curr <- ll_prop; log_prior_curr <- log_prior_prop
-      }
-    }
-    
-    # Update alpha
-    v_prop <- rnorm(1, v_curr, prop_sd$v)
-    alpha_prop <- exp(v_prop)
-    if (alpha_prop > 0 && alpha_prop <= 5) {
-      ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_prop, mu_curr, K)
-      log_prior_prop <- -0.5*log(rho_curr*(1-rho_curr)) - log(alpha_prop)
-      logA <- (ll_prop + log_prior_prop) - (ll_curr + log_prior_curr)
-      if (log(runif(1)) < logA) {
-        v_curr <- v_prop; alpha_curr <- alpha_prop
-        ll_curr <- ll_prop; log_prior_curr <- log_prior_prop
-      }
-    }
-    
-    # Update mu (uniform prior)
-    mu_prop <- (mu_curr + rnorm(1, 0, prop_sd$mu)) %% two.pi
-    ll_prop <- loglik_dws(theta_vec, rho_curr, alpha_curr, mu_prop, K)
-    logA <- ll_prop - ll_curr
-    if (log(runif(1)) < logA) {
-      mu_curr <- mu_prop; ll_curr <- ll_prop
-    }
-    
-    if (iter > burnin && ((iter - burnin) %% thin == 0)) {
-      idx <- (iter - burnin)/thin
-      out$rho[idx] <- rho_curr
-      out$alpha[idx] <- alpha_curr
-      out$mu[idx] <- mu_curr
-    }
-  }
-  return(out)
-}
-
-# -------------- Compute BE & PR under SLLF (L5) --------------
-compute_BE_PR_SLLF <- function(samples) {
-  log_rho <- log(samples$rho)
-  log_alpha <- log(samples$alpha)
-  log_mu <- log(samples$mu)
-  
-  Elog_rho <- mean(log_rho); Varlog_rho <- var(log_rho)
-  Elog_alpha <- mean(log_alpha); Varlog_alpha <- var(log_alpha)
-  Elog_mu <- mean(log_mu); Varlog_mu <- var(log_mu)
-  
-  BE_rho <- exp(Elog_rho)
-  PR_rho <- exp(Elog_rho) * Varlog_rho
-  BE_alpha <- exp(Elog_alpha)
-  PR_alpha <- exp(Elog_alpha) * Varlog_alpha
-  BE_mu <- exp(Elog_mu)
-  PR_mu <- exp(Elog_mu) * Varlog_mu
-  
-  return(list(BE = c(rho = BE_rho, alpha = BE_alpha, mu = BE_mu),
-              PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
-}
-
-# ==========================================================
-# SIMULATION LOOP
-# ==========================================================
-sample_sizes <- c(20, 40, 60, 80, 100)
-rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
-
-results <- data.frame(
-  n = integer(), 
-  BE_rho = numeric(), PR_rho = numeric(),
-  BE_alpha = numeric(), PR_alpha = numeric(),
-  BE_mu = numeric(), PR_mu = numeric()
-)
-
-for (n in sample_sizes) {
-  cat("\nRunning for sample size n =", n, "...\n")
-  theta <- r_dws(n, rho_true, alpha_true, mu_true)
-  mcmc_out <- mcmc_dws(theta)
-  res <- compute_BE_PR_SLLF(mcmc_out)
-  results <- rbind(results, data.frame(
-    n = n,
-    BE_rho = res$BE["rho"], PR_rho = res$PR["rho"],
-    BE_alpha = res$BE["alpha"], PR_alpha = res$PR["alpha"],
-    BE_mu = res$BE["mu"], PR_mu = res$PR["mu"]
-  ))
-}
-
-cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under SLLF (L5) =====\n")
-print(round(results, 5))
-
-
-
-
-
-
-
-
-# ==========================================================
-# Corrected MCMC for Wrapped Fourier Model
-# Jeffreys' prior (moderated) + SELF loss (posterior mean / var)
-# Robustified proposals, bounds and diagnostics
-# ==========================================================
 rm(list=ls())
 set.seed(123)
 two.pi <- 2*pi
@@ -966,9 +165,9 @@ compute_BE_PR_SELF <- function(samples) {
               PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
 }
 
-# ==========================================================
 # SIMULATION LOOP FOR DIFFERENT SAMPLE SIZES
-# ==========================================================
+
+
 sample_sizes <- c(20, 40, 60, 80, 100)
 rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
 
@@ -1024,12 +223,11 @@ print(round(results, 5))
 
 
 
-# ==========================================================
 # MCMC for Wrapped Fourier Model
 # Beta prior on rho + Uniform priors on alpha and mu
 # SELF loss (Bayes estimator = posterior mean, PR = posterior variance)
-# Robust proposals, bounds and diagnostics
-# ==========================================================
+
+
 rm(list=ls())
 set.seed(123)
 two.pi <- 2*pi
@@ -1199,9 +397,9 @@ compute_BE_PR_SELF <- function(samples) {
               PR = c(rho = PR_rho, alpha = PR_alpha, mu = PR_mu)))
 }
 
-# ==========================================================
 # SIMULATION LOOP FOR DIFFERENT SAMPLE SIZES
-# ==========================================================
+
+
 sample_sizes <- c(20, 40, 60, 80, 100)
 rho_true <- 0.6; alpha_true <- 1.0; mu_true <- pi/2
 
@@ -2225,6 +1423,284 @@ for (n in sample_sizes) {
 
 cat("\n===== Bayes Estimators (BE) and Posterior Risks (PR) under SLLF (L5) =====\n")
 print(round(results, 6))
+
+
+
+
+
+
+# ------------------------------------------------------------
+# BE values for Jeffrey's Prior under different loss functions
+# ------------------------------------------------------------
+
+# x-axis index for the 5 BE values
+x <- c(20,40,60,80,100)  
+
+# SELF
+BE_SELF  <- c(0.23146, 0.68008 , 0.59804 , 0.64965 , 0.45121 )
+
+# WSELF
+BE_WSELF <- c(0.23146 , 0.68008 , 0.59804 , 0.64965 , 0.45121 )
+
+# M/Q-SELF
+BE_MQ    <- c(0.00005 , 0.57801 , 0.50761 , 0.50278 , 0.55684 )
+
+# SLLF
+BE_SLLF  <- c(0.000110 , 0.630321 , 0.561308 , 0.416286 , 0.623942 )
+
+# KLF
+BE_KLF   <- c(0.000110 , 0.630321 , 0.561308 , 0.416286, 0.623942 )
+
+
+# ------------------------------------------------------------
+# PLOT
+# ------------------------------------------------------------
+
+plot(x, BE_SELF, type="o", pch=16, lwd=2, ylim=c(0,1),
+     xlab="n", ylab="Bayes Estimate (BE)",
+     main="Bayes Estimates for Jeffrey's Prior Under Different Loss Functions")
+
+lines(x, BE_WSELF, type="o", pch=17, lwd=2, col="red")
+lines(x, BE_MQ,    type="o", pch=15, lwd=2, col="blue")
+lines(x, BE_SLLF,  type="o", pch=18, lwd=2, col="darkgreen")
+lines(x, BE_KLF,   type="o", pch=4,  lwd=2, col="purple")
+
+legend("topleft",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black","red","blue","darkgreen","purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+
+
+
+####################
+# ------------------------------------------------------------
+# Posterior Risks for Jeffrey's Prior (UP) under different loss functions
+# ------------------------------------------------------------
+
+x <- c(20,40,60,80,100)   # index for the 5 posterior risk values
+
+# SELF
+PR_SELF  <- c(0.01628, 0.00521, 0.00471, 0.00367, 0.00429)
+
+# WSELF
+PR_WSELF <- c(0.01628, 0.00521, 0.00471, 0.00367, 0.00429)
+
+# M/Q-SELF
+PR_MQ    <- c(0.94093, 0.02634, 0.03059, 0.02334, 0.01180)
+
+# SLLF
+PR_SLLF  <- c(0.001417, 0.019016, 0.025339, 0.032779, 0.007847)
+
+# KLF
+PR_KLF   <- c(0.50857, 0.019016, 0.025339, 0.032779, 0.007847)
+
+# ------------------------------------------------------------
+# Plot
+# ------------------------------------------------------------
+
+plot(x, PR_SELF, type="o", lwd=2, pch=16, ylim=c(0, max(PR_MQ)),
+     xlab="n", ylab="Posterior Risk",
+     main="Posterior Risk for JP Under Different Loss Functions")
+
+lines(x, PR_WSELF, type="o", lwd=2, pch=17, col="red")
+lines(x, PR_MQ,    type="o", lwd=2, pch=15, col="blue")
+lines(x, PR_SLLF,  type="o", lwd=2, pch=18, col="darkgreen")
+lines(x, PR_KLF,   type="o", lwd=2, pch=4,  col="purple")
+
+legend("topright",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black", "red", "blue", "darkgreen", "purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+
+
+#########################
+#For beta prior
+# x-axis index for the 5 BE values
+x <- c(20,40,60,80,100)  
+
+# SELF
+BE_SELF  <- c(0.26514, 0.35085  , 0.51295  , 0.57945 , 0.51075 )
+
+# WSELF
+BE_WSELF <- c(0.20675  , 0.46201 , 0.48318  , 0.54893 ,0.51456  )
+
+# M/Q-SELF
+BE_MQ    <- c(0.13007  , 0.45433  , 0.37637  , 0.58133 , 0.53170 )
+
+# SLLF
+BE_SLLF  <- c(0.000078 , 0.468032  , 0.616188  , 0.571754  , 0.542032 )
+
+# KLF
+BE_KLF   <- c(0.000078 , 0.468032  , 0.616188  , 0.571754 , 0.542032 )
+
+
+# ------------------------------------------------------------
+# PLOT
+# ------------------------------------------------------------
+
+plot(x, BE_SELF, type="o", pch=16, lwd=2, ylim=c(0,1),
+     xlab="n", ylab="Bayes Estimate (BE)",
+     main="Bayes Estimates for Beta Prior Under Different Loss Functions")
+
+lines(x, BE_WSELF, type="o", pch=17, lwd=2, col="red")
+lines(x, BE_MQ,    type="o", pch=15, lwd=2, col="blue")
+lines(x, BE_SLLF,  type="o", pch=18, lwd=2, col="darkgreen")
+lines(x, BE_KLF,   type="o", pch=4,  lwd=2, col="purple")
+
+legend("topleft",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black","red","blue","darkgreen","purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+# Posterior Risks for Beta Prior (UP) under different loss functions
+# ------------------------------------------------------------
+
+x <- c(20,40,60,80,100)   # index for the 5 posterior risk values
+
+# SELF
+PR_SELF  <- c(0.02733, 0.01275, 0.00498, 0.00348, 0.00331)
+
+# WSELF
+PR_WSELF <- c(0.09847, 0.02605, 0.01119, 0.00734, 0.00713)
+
+# M/Q-SELF
+PR_MQ    <- c(0.46216, 0.05518, 0.04899, 0.01110, 0.01539)
+
+# SLLF
+PR_SLLF  <- c(0.922221, 0.045177, 0.015014, 0.012574, 0.012103)
+
+# KLF
+PR_KLF   <- c(0.922221, 0.045177, 0.015014, 0.012574, 0.012103)
+
+# ------------------------------------------------------------
+# Plot
+# ------------------------------------------------------------
+
+plot(x, PR_SELF, type="o", lwd=2, pch=16, ylim=c(0, max(PR_MQ)),
+     xlab="n", ylab="Posterior Risk",
+     main="Posterior Risk for BP Under Different Loss Functions")
+
+lines(x, PR_WSELF, type="o", lwd=2, pch=17, col="red")
+lines(x, PR_MQ,    type="o", lwd=2, pch=15, col="blue")
+lines(x, PR_SLLF,  type="o", lwd=2, pch=18, col="darkgreen")
+lines(x, PR_KLF,   type="o", lwd=2, pch=4,  col="purple")
+
+legend("topright",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black", "red", "blue", "darkgreen", "purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+
+
+
+
+
+
+
+
+#########################################
+#for CP
+# x-axis index for the 5 BE values
+x <- c(20,40,60,80,100)  
+
+# SELF
+BE_SELF  <- c(0.38446 , 0.38430   ,0.59855   , 0.58170 , 0.48753 )
+
+# WSELF
+BE_WSELF <- c(0.37407  , 0.60509  , 0.54255   , 0.54209 , 0.57918 )
+
+# M/Q-SELF
+BE_MQ    <- c(0.01086  , 0.46128  , 0.48557  , 0.54822  , 0.55036 )
+
+# SLLF
+BE_SLLF  <- c(0.392943 , 0.504422   , 0.510614 , 0.560996  , 0.564262 )
+
+# KLF
+BE_KLF   <- c(0.392943 , 0.504422   , 0.510614   , 0.560996  , 0.564262 )
+
+
+# ------------------------------------------------------------
+# PLOT
+# ------------------------------------------------------------
+
+plot(x, BE_SELF, type="o", pch=16, lwd=2, ylim=c(0,1),
+     xlab="n", ylab="Bayes Estimate (BE)",
+     main="Bayes Estimates for Semi-conjugate hierarchical Prior Under Different Loss Functions")
+
+lines(x, BE_WSELF, type="o", pch=17, lwd=2, col="red")
+lines(x, BE_MQ,    type="o", pch=15, lwd=2, col="blue")
+lines(x, BE_SLLF,  type="o", pch=18, lwd=2, col="darkgreen")
+lines(x, BE_KLF,   type="o", pch=4,  lwd=2, col="purple")
+
+legend("topleft",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black","red","blue","darkgreen","purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+# Posterior Risks for Conjugate Prior (CP) under different loss functions
+# ------------------------------------------------------------
+
+x <- c(20,40,60,80,100)   # index for the 5 posterior risk values
+
+# SELF
+PR_SELF  <- c(0.02356, 0.00903, 0.00461, 0.00337, 0.00355)
+
+# WSELF
+PR_WSELF <- c(0.09324, 0.01257, 0.01115, 0.00838, 0.00543)
+
+# M/Q-SELF
+PR_MQ    <- c(0.93400, 0.05448, 0.02846, 0.01278, 0.01083)
+
+# SLLF
+PR_SLLF  <- c(0.115177, 0.022512, 0.013377, 0.006564, 0.006100)
+
+# KLF
+PR_KLF   <- c(0.115177, 0.022512, 0.013377, 0.006564, 0.006100)
+
+# ------------------------------------------------------------
+# Plot
+# ------------------------------------------------------------
+
+plot(x, PR_SELF, type="o", lwd=2, pch=16, ylim=c(0, max(PR_MQ)),
+     xlab="n", ylab="Posterior Risk",
+     main="Posterior Risk for CP Under Different Loss Functions")
+
+lines(x, PR_WSELF, type="o", lwd=2, pch=17, col="red")
+lines(x, PR_MQ,    type="o", lwd=2, pch=15, col="blue")
+lines(x, PR_SLLF,  type="o", lwd=2, pch=18, col="darkgreen")
+lines(x, PR_KLF,   type="o", lwd=2, pch=4,  col="purple")
+
+legend("topright",
+       legend=c("SELF", "WSELF", "M/Q-SELF", "SLLF", "KLF"),
+       col=c("black", "red", "blue", "darkgreen", "purple"),
+       pch=c(16,17,15,18,4),
+       lwd=2)
+
+
+
+
+
+
+
+
+
 
 
 
