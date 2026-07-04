@@ -1,0 +1,45 @@
+# PDF of Wrapped Stable Distribution
+
+
+wrapped_stable_pdf <- function(theta, rho, alpha, mu, n_terms = 1000) {
+  # Initialize with the constant term
+  pdf_val <- rep(1, length(theta))
+  
+  # Add Fourier series terms
+  for (j in 1:n_terms) {
+    pdf_val <- pdf_val + 2 * rho^(j^alpha) * cos(j * (theta - mu))
+  }
+  
+  return(pdf_val / (2 * pi))
+}
+
+params <- list(
+  list(rho = 0.4, alpha = 1.2, mu = 0.785),   # top-left
+  list(rho = 0.7, alpha = 1.5, mu = 1.571),   # top-right
+  list(rho = 0.9, alpha = 1,   mu = 3.142),   # bottom-left
+  list(rho = 0.6, alpha = 2,   mu = 4.712)    # bottom-right
+)
+
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+
+theta_seq <- seq(0, 2 * pi, length.out = 1000)
+
+for (p in params) {
+  rho   <- p$rho
+  alpha <- p$alpha
+  mu    <- p$mu
+  
+    dens <- wrapped_stable_pdf(theta_seq, rho, alpha, mu)
+  
+    dens <- pmax(dens, 0)
+  
+    plot(theta_seq, dens,
+       type = "l", lwd = 1.5,
+       xlab = expression(theta),
+       ylab = "Density",
+       main = bquote(rho == .(rho) ~ "," ~ alpha == .(alpha) ~ "," ~ mu == .(mu)),
+       xaxt = "n")
+  
+  # x-axis ticks at 0,1,2,3,4,5,6
+  axis(1, at = 0:6)
+}
